@@ -33,11 +33,31 @@ jobs:
             "$SDKMANAGER" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0" || true
           fi
 
-      - name: Prepare Gradle wrapper and debug keystore
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Prepare environment & debug keystore
         run: |
-          chmod +x gradlew
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+          fi
+          if [ ! -f .env.example ]; then
+            touch .env.example
+          fi
           if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
       - name: Prepare release signing keystore
@@ -70,14 +90,11 @@ jobs:
             echo "Note: RELEASE_KEYSTORE_BASE64 secret not set; Release APK signed with a temporary CI keystore. Use Pingza-Debug-APK for consistent test installs, or add RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD in GitHub Settings -> Secrets and variables -> Actions." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: gradle :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug & Release APKs
-        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon
+        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
