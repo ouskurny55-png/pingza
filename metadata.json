@@ -1,0 +1,6 @@
+{
+  "name": "Pingza",
+  "description": "Direct customer-to-admin messaging app for pingza.xyz with live push notifications, notification direct reply, read receipts, dark mode, and low-bandwidth offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
