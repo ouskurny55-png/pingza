@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
                                 onAttachImage = viewModel::attachImage,
                                 onAttachDocument = viewModel::attachDocument,
                                 onClearAttachment = viewModel::clearAttachment,
-                                onStartVoiceRecord = viewModel::startVoiceRecording,
+                                onStartVoiceRecord = { holdToRecord -> viewModel.startVoiceRecording(holdToRecord) },
                                 onCancelVoiceRecord = viewModel::cancelVoiceRecording,
                                 onSendVoiceRecord = viewModel::stopAndSendVoiceRecording,
                                 onToggleAudioPlayback = viewModel::toggleAudioPlayback,
@@ -92,6 +92,7 @@ class MainActivity : ComponentActivity() {
                             brandName = state.settings.brandDisplayName,
                             brandLogoUrl = state.settings.brandLogoDataUrl,
                             strings = strings,
+                            onCallConnected = viewModel::onCallConnected,
                             onEndCall = viewModel::endCall
                         )
                     }

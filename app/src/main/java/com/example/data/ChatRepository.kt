@@ -168,60 +168,107 @@ class ChatRepository(
         }
     }
 
-    suspend fun logCallCompleted(
-        callType: String,
-        durationSec: Int,
-        outcome: String,
-        isCustomCall: Boolean
+    suspend fun markCallStageConnected(
+        isCustomCall: Boolean,
+        markWelcomeCallUsed: Boolean
     ) = withContext(Dispatchers.IO) {
+        if (!isCustomCall && !markWelcomeCallUsed) return@withContext
         val settings = preferences.getCurrentSettings()
-        val msgId = "call_" + UUID.randomUUID().toString().replace("-", "").take(10)
-        val now = System.currentTimeMillis()
-        val label = if (callType == "video") "Video call" else "Audio call"
+        val payload = buildMap {
+            if (isCustomCall) {
+                put("customCallUsed", true)
+                put("welcomeCallUsed", true)
+            } else if (markWelcomeCallUsed) {
+                put("welcomeCallUsed", true)
+            }
+        }
+        if (payload.isEmpty()) return@withContext
 
-        val callEntity = ChatMessageEntity(
-            id = msgId,
-            senderRole = SenderRole.CUSTOMER.name,
-            body = label,
-            messageKind = "callLog",
-            callType = callType,
-            callDurationSec = durationSec,
-            callOutcome = outcome,
-            status = MessageStatus.SENT.name,
-            createdAtMillis = now,
-            syncedToServer = false
-        )
-        dao.upsertMessage(callEntity)
+        _conversationSummary.value?.let { current ->
+            _conversationSummary.value = current.copy(
+                customCallUsed = current.customCallUsed || (payload["customCallUsed"] == true),
+                welcomeCallUsed = current.welcomeCallUsed || (payload["welcomeCallUsed"] == true)
+            )
+        }
 
         if (networkMonitor.currentNetworkQuality() != NetworkQuality.OFFLINE) {
             runCatching {
-                val resp = api.postMessage(
-                    settings.sessionId,
-                    PostMessageRequest(
-                        id = msgId,
-                        sender = "customer",
-                        text = label,
-                        timestamp = now,
-                        messageKind = "callLog",
+                val stageResp = api.postStage(settings.sessionId, payload)
+                stageResp.conversation?.let { _conversationSummary.value = it }
+            }
+        }
+    }
+
+    suspend fun logCallOutcome(
+        callType: String,
+        durationSec: Int,
+        outcome: String,
+        followUpStage: String?
+    ) = withContext(Dispatchers.IO) {
+        val settings = preferences.getCurrentSettings()
+        val normalizedDuration = durationSec.coerceAtLeast(0)
+        var loggedViaServer = false
+
+        if (networkMonitor.currentNetworkQuality() != NetworkQuality.OFFLINE) {
+            runCatching {
+                val resp = api.logCall(
+                    sessionId = settings.sessionId,
+                    payload = com.example.data.remote.LogCallRequest(
                         callType = callType,
-                        callDurationSec = durationSec,
-                        callOutcome = outcome
+                        durationSec = normalizedDuration,
+                        outcome = outcome
                     )
                 )
                 resp.conversation?.let { _conversationSummary.value = it }
-                dao.updateDeliveryStatus(msgId, MessageStatus.SEEN.name, true)
-
-                val stageFlag = if (isCustomCall) "customCallUsed" else "welcomeCallUsed"
-                val stageResp = api.postStage(settings.sessionId, mapOf(stageFlag to true))
-                stageResp.conversation?.let { _conversationSummary.value = it }
-
-                if (outcome == "completed") {
-                    val seqKey = if (isCustomCall) "repeatCall" else "afterCall"
-                    backgroundScope.launch {
-                        triggerSequence(settings.sessionId, seqKey, true)
-                    }
+                resp.message?.let { dto ->
+                    val dtoId = dto.id?.takeIf { it.isNotBlank() }
+                        ?: "call_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    val entity = dto.toEntity(dtoId, settings.serverBaseUrl, null)
+                    dao.upsertMessage(entity)
+                    loggedViaServer = true
                 }
             }
+        }
+
+        if (!loggedViaServer) {
+            val msgId = "call_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            val now = System.currentTimeMillis()
+            val label = buildCallLogText(callType, normalizedDuration, outcome)
+            dao.upsertMessage(
+                ChatMessageEntity(
+                    id = msgId,
+                    senderRole = SenderRole.CUSTOMER.name,
+                    body = label,
+                    messageKind = "callLog",
+                    callType = callType,
+                    callDurationSec = normalizedDuration,
+                    callOutcome = outcome,
+                    status = MessageStatus.SEEN.name,
+                    createdAtMillis = now,
+                    syncedToServer = true
+                )
+            )
+        }
+
+        if (!followUpStage.isNullOrBlank() &&
+            networkMonitor.currentNetworkQuality() != NetworkQuality.OFFLINE
+        ) {
+            backgroundScope.launch {
+                triggerSequence(settings.sessionId, followUpStage, true)
+            }
+        }
+    }
+
+    private fun buildCallLogText(callType: String, durationSec: Int, outcome: String): String {
+        val baseLabel = if (callType == "video") "Video call" else "Audio call"
+        return when (outcome) {
+            "completed" -> {
+                val mins = durationSec / 60
+                val secs = durationSec % 60
+                String.format(java.util.Locale.US, "%s · %d:%02d", baseLabel, mins, secs)
+            }
+            "missed" -> if (callType == "video") "Missed video call" else "Missed audio call"
+            else -> if (callType == "video") "Cancelled video call" else "Cancelled audio call"
         }
     }
 

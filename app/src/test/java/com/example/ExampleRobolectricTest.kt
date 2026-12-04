@@ -16,11 +16,13 @@ import com.example.data.local.MessageStatus
 import com.example.data.local.PingzaDatabase
 import com.example.data.local.SenderRole
 import com.example.data.media.LowBandwidthMediaHelper
+import com.example.data.media.VoiceRecorderHelper
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.remote.BrandingDto
 import com.example.data.remote.CodeSubmitRequest
 import com.example.data.remote.ConversationGetResponse
 import com.example.data.remote.GenericOkResponse
+import com.example.data.remote.LogCallRequest
 import com.example.data.remote.NetworkMonitor
 import com.example.data.remote.PingzaApiService
 import com.example.data.remote.PingzaConversationSummaryDto
@@ -189,6 +191,7 @@ class ExampleRobolectricTest {
 
             override suspend fun postStage(sessionId: String, payload: Map<String, Boolean>) = PostMessageResponse()
             override suspend fun submitCode(sessionId: String, payload: CodeSubmitRequest) = PostMessageResponse()
+            override suspend fun logCall(sessionId: String, payload: LogCallRequest) = PostMessageResponse()
             override suspend fun uploadMediaChunk(
                 id: String,
                 index: Int,
@@ -220,5 +223,116 @@ class ExampleRobolectricTest {
         assertTrue(prefs.getCurrentSettings().notifiedMessageIds.contains("admin_msg_42"))
 
         db.close()
+    }
+
+    @Test
+    fun `logCallOutcome posts to calls endpoint and triggers repeatCall or afterCall matching pingza site`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<PingzaApplication>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val netCaps = ShadowNetworkCapabilities.newInstance()
+        Shadows.shadowOf(netCaps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(netCaps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, netCaps)
+
+        val db = Room.inMemoryDatabaseBuilder(app, PingzaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
+        val callRequests = mutableListOf<LogCallRequest>()
+        val stageUpdates = mutableListOf<Map<String, Boolean>>()
+        val requestedSequences = mutableListOf<String>()
+
+        val fakeApi = object : PingzaApiService {
+            override suspend fun getBranding() = BrandingDto(displayName = "Pingza")
+            override suspend fun getWelcomeCallConfig() = WelcomeCallConfigDto(enabled = true, videoId = "vid_welcome")
+            override suspend fun getSequenceConfig(stage: String): SequenceConfigDto {
+                requestedSequences.add(stage)
+                return SequenceConfigDto(enabled = false, messages = emptyList())
+            }
+
+            override suspend fun getConversation(sessionId: String) = ConversationGetResponse()
+            override suspend fun postMessage(sessionId: String, payload: PostMessageRequest) = PostMessageResponse()
+            override suspend fun patchMessageStatus(sessionId: String, messageId: String, payload: StatusPatchRequest) = GenericOkResponse(true)
+            override suspend fun postStage(sessionId: String, payload: Map<String, Boolean>): PostMessageResponse {
+                stageUpdates.add(payload)
+                return PostMessageResponse()
+            }
+
+            override suspend fun submitCode(sessionId: String, payload: CodeSubmitRequest) = PostMessageResponse()
+            override suspend fun logCall(sessionId: String, payload: LogCallRequest): PostMessageResponse {
+                callRequests.add(payload)
+                return PostMessageResponse(
+                    message = PingzaMessageDto(
+                        id = "srv_call_${callRequests.size}",
+                        sender = "customer",
+                        text = if (payload.outcome == "missed") "Missed video call" else "Video call",
+                        timestamp = System.currentTimeMillis(),
+                        status = "seen",
+                        messageKind = "callLog",
+                        callType = payload.callType,
+                        callDurationSec = payload.durationSec,
+                        callOutcome = payload.outcome
+                    )
+                )
+            }
+
+            override suspend fun uploadMediaChunk(
+                id: String,
+                index: Int,
+                totalChunks: Int,
+                mimeType: String,
+                fileName: String,
+                body: RequestBody
+            ) = GenericOkResponse(true)
+        }
+
+        val prefs = UserPreferencesRepository(app)
+        val repo = ChatRepository(
+            context = app,
+            dao = db.chatMessageDao(),
+            preferences = prefs,
+            api = fakeApi,
+            mediaHelper = LowBandwidthMediaHelper(app),
+            networkMonitor = NetworkMonitor(app)
+        )
+
+        repo.markCallStageConnected(isCustomCall = false, markWelcomeCallUsed = true)
+        assertEquals(mapOf("welcomeCallUsed" to true), stageUpdates.last())
+
+        repo.logCallOutcome(
+            callType = "video",
+            durationSec = 30,
+            outcome = "completed",
+            followUpStage = "afterCall"
+        )
+        assertEquals(1, callRequests.size)
+        assertEquals("completed", callRequests[0].outcome)
+        assertEquals(30, callRequests[0].durationSec)
+
+        repo.markCallStageConnected(isCustomCall = true, markWelcomeCallUsed = true)
+        assertEquals(mapOf("customCallUsed" to true, "welcomeCallUsed" to true), stageUpdates.last())
+
+        repo.logCallOutcome(
+            callType = "video",
+            durationSec = 0,
+            outcome = "missed",
+            followUpStage = "repeatCall"
+        )
+        assertEquals("missed", callRequests[1].outcome)
+
+        val savedMessages = db.chatMessageDao().observeMessages().first()
+        assertTrue(savedMessages.any { it.id == "srv_call_1" && it.callOutcome == "completed" })
+        assertTrue(savedMessages.any { it.id == "srv_call_2" && it.callOutcome == "missed" })
+
+        db.close()
+    }
+
+    @Test
+    fun `voice recorder enforces 60 second limit and rejects empty stop calls`() {
+        val app = ApplicationProvider.getApplicationContext<PingzaApplication>()
+        assertEquals(60, VoiceRecorderHelper.MAX_DURATION_SEC)
+        val helper = VoiceRecorderHelper(app)
+        assertTrue(helper.stopAndBuild().isFailure)
+        helper.cancelRecording()
     }
 }

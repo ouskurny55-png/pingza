@@ -144,6 +144,13 @@ data class CodeSubmitRequest(
 )
 
 @JsonClass(generateAdapter = true)
+data class LogCallRequest(
+    @Json(name = "callType") val callType: String,
+    @Json(name = "durationSec") val durationSec: Int,
+    @Json(name = "outcome") val outcome: String
+)
+
+@JsonClass(generateAdapter = true)
 data class GenericOkResponse(
     @Json(name = "ok") val ok: Boolean = true
 )

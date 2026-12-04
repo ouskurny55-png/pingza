@@ -57,6 +57,12 @@ interface PingzaApiService {
         @Body payload: CodeSubmitRequest
     ): PostMessageResponse
 
+    @POST("api/conversations/{sessionId}/calls")
+    suspend fun logCall(
+        @Path("sessionId") sessionId: String,
+        @Body payload: LogCallRequest
+    ): PostMessageResponse
+
     @POST("api/media/upload-chunk")
     suspend fun uploadMediaChunk(
         @Query("id") id: String,

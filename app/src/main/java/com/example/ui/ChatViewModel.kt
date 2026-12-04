@@ -24,6 +24,7 @@ import com.example.data.remote.WelcomeCallConfigDto
 import com.example.notifications.PingzaNotificationManager
 import com.example.sync.PingzaSyncService
 import com.example.sync.SyncWakeReceiver
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -39,12 +40,29 @@ enum class AppScreen {
     SETTINGS
 }
 
+enum class CallMode {
+    CUSTOM,
+    WELCOME,
+    REPEAT,
+    DENIED
+}
+
+enum class CallPhase {
+    RINGING,
+    CONNECTED,
+    DENIED_DISCONNECTING,
+    REPEAT_DISCONNECTING
+}
+
 data class ActiveCallState(
     val callType: String,
+    val callMode: CallMode,
+    val initialPhase: CallPhase,
     val videoUrl: String?,
     val maxDurationSec: Int,
     val ringDurationSec: Int,
-    val isCustomCall: Boolean
+    val hasWelcomeVideo: Boolean,
+    val isOffline: Boolean = false
 )
 
 data class PingzaUiState(
@@ -58,6 +76,7 @@ data class PingzaUiState(
     val pendingAttachment: PreparedAttachment? = null,
     val isRemoteTyping: Boolean = false,
     val isRecordingVoice: Boolean = false,
+    val isHoldRecording: Boolean = false,
     val recordingSeconds: Int = 0,
     val playingAudioMessageId: String? = null,
     val activeCall: ActiveCallState? = null,
@@ -71,6 +90,7 @@ private data class TransientUiState(
     val composerText: String = "",
     val pendingAttachment: PreparedAttachment? = null,
     val isRecordingVoice: Boolean = false,
+    val isHoldRecording: Boolean = false,
     val recordingSeconds: Int = 0,
     val activeCall: ActiveCallState? = null,
     val isSyncing: Boolean = false,
@@ -121,6 +141,7 @@ class ChatViewModel(
             pendingAttachment = ui.pendingAttachment,
             isRemoteTyping = typing,
             isRecordingVoice = ui.isRecordingVoice,
+            isHoldRecording = ui.isHoldRecording,
             recordingSeconds = ui.recordingSeconds,
             playingAudioMessageId = playingId,
             activeCall = ui.activeCall,
@@ -245,15 +266,34 @@ class ChatViewModel(
         }
     }
 
-    fun startVoiceRecording() {
+    private var voiceTimerJob: Job? = null
+
+    fun startVoiceRecording(holdToRecord: Boolean = false) {
+        if (transientState.value.isRecordingVoice) return
         voiceRecorder.startRecording()
             .onSuccess {
-                transientState.update { it.copy(isRecordingVoice = true, recordingSeconds = 0) }
-                viewModelScope.launch {
-                    while (transientState.value.isRecordingVoice) {
+                voiceTimerJob?.cancel()
+                transientState.update {
+                    it.copy(
+                        isRecordingVoice = true,
+                        isHoldRecording = holdToRecord,
+                        recordingSeconds = 0
+                    )
+                }
+                voiceTimerJob = viewModelScope.launch {
+                    var elapsed = 0
+                    while (isActive && transientState.value.isRecordingVoice) {
                         delay(1000L)
-                        if (transientState.value.isRecordingVoice) {
-                            transientState.update { it.copy(recordingSeconds = it.recordingSeconds + 1) }
+                        if (!transientState.value.isRecordingVoice) break
+                        elapsed += 1
+                        if (elapsed >= VoiceRecorderHelper.MAX_DURATION_SEC) {
+                            transientState.update {
+                                it.copy(recordingSeconds = VoiceRecorderHelper.MAX_DURATION_SEC)
+                            }
+                            stopAndSendVoiceRecording()
+                            break
+                        } else {
+                            transientState.update { it.copy(recordingSeconds = elapsed) }
                         }
                     }
                 }
@@ -264,12 +304,21 @@ class ChatViewModel(
     }
 
     fun cancelVoiceRecording() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
         voiceRecorder.cancelRecording()
-        transientState.update { it.copy(isRecordingVoice = false, recordingSeconds = 0) }
+        transientState.update {
+            it.copy(isRecordingVoice = false, isHoldRecording = false, recordingSeconds = 0)
+        }
     }
 
     fun stopAndSendVoiceRecording() {
-        transientState.update { it.copy(isRecordingVoice = false, recordingSeconds = 0) }
+        if (!transientState.value.isRecordingVoice) return
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        transientState.update {
+            it.copy(isRecordingVoice = false, isHoldRecording = false, recordingSeconds = 0)
+        }
         voiceRecorder.stopAndBuild()
             .onSuccess { note ->
                 viewModelScope.launch {
@@ -277,7 +326,9 @@ class ChatViewModel(
                 }
             }
             .onFailure { err ->
-                transientState.update { it.copy(statusFeedback = err.message) }
+                if (err.message != "Recording too short") {
+                    transientState.update { it.copy(statusFeedback = err.message) }
+                }
             }
     }
 
@@ -300,54 +351,166 @@ class ChatViewModel(
         val state = uiState.value
         val base = state.settings.serverBaseUrl.trimEnd('/')
         val conv = state.conversation
-        val hasCustomCall = conv?.codeStatus == "approved" &&
-            !conv.customCallVideoId.isNullOrBlank() &&
-            !conv.customCallUsed
+        val cfg = state.welcomeCallConfig
+        val isOffline = state.networkQuality == NetworkQuality.OFFLINE
 
-        val videoUrl: String?
-        val durationSec: Int
-        val ringSec: Int
-        val isCustom: Boolean
+        val fourRepliesDone = conv?.welcomeSent == true &&
+            conv.secondReplySent &&
+            conv.thirdReplySent &&
+            conv.fourthReplySent
+
+        if (callType == "audio") {
+            val mode = if (!fourRepliesDone) CallMode.DENIED else CallMode.WELCOME
+            val phase = if (!fourRepliesDone) CallPhase.DENIED_DISCONNECTING else CallPhase.RINGING
+            transientState.update {
+                it.copy(
+                    activeCall = ActiveCallState(
+                        callType = "audio",
+                        callMode = mode,
+                        initialPhase = phase,
+                        videoUrl = null,
+                        maxDurationSec = 0,
+                        ringDurationSec = 0,
+                        hasWelcomeVideo = false,
+                        isOffline = isOffline
+                    )
+                )
+            }
+            return
+        }
+
+        // Priority 1: Approved custom video call
+        val hasCustomCall = conv?.codeStatus == "approved" &&
+            conv.customCallVideoId.isNotBlank() &&
+            !conv.customCallUsed &&
+            conv.customCallDurationMin >= 1
 
         if (conv != null && hasCustomCall) {
-            videoUrl = "$base/api/media/${conv.customCallVideoId}"
-            durationSec = (conv.customCallDurationMin.coerceAtLeast(1)) * 60
-            ringSec = 2
-            isCustom = true
-        } else {
-            val cfg = state.welcomeCallConfig
-            videoUrl = if (cfg != null && cfg.enabled && cfg.videoId.isNotBlank()) {
-                "$base/api/media/${cfg.videoId}"
-            } else {
-                null
+            transientState.update {
+                it.copy(
+                    activeCall = ActiveCallState(
+                        callType = "video",
+                        callMode = CallMode.CUSTOM,
+                        initialPhase = CallPhase.RINGING,
+                        videoUrl = "$base/api/media/${conv.customCallVideoId}",
+                        maxDurationSec = (conv.customCallDurationMin.coerceAtLeast(1)) * 60,
+                        ringDurationSec = cfg?.ringDurationSec?.coerceIn(1, 30) ?: 5,
+                        hasWelcomeVideo = true,
+                        isOffline = isOffline
+                    )
+                )
             }
-            durationSec = cfg?.callDurationSec?.coerceIn(5, 300) ?: 30
-            ringSec = cfg?.ringDurationSec?.coerceIn(1, 10) ?: 3
-            isCustom = false
+            return
         }
+
+        // Priority 2: Four sequence replies not yet completed -> denied
+        if (!fourRepliesDone) {
+            transientState.update {
+                it.copy(
+                    activeCall = ActiveCallState(
+                        callType = "video",
+                        callMode = CallMode.DENIED,
+                        initialPhase = CallPhase.DENIED_DISCONNECTING,
+                        videoUrl = null,
+                        maxDurationSec = 0,
+                        ringDurationSec = 0,
+                        hasWelcomeVideo = false,
+                        isOffline = isOffline
+                    )
+                )
+            }
+            return
+        }
+
+        // Priority 3: Welcome call already used -> unavailable / repeatCall flow
+        if (conv.welcomeCallUsed) {
+            transientState.update {
+                it.copy(
+                    activeCall = ActiveCallState(
+                        callType = "video",
+                        callMode = CallMode.REPEAT,
+                        initialPhase = CallPhase.REPEAT_DISCONNECTING,
+                        videoUrl = null,
+                        maxDurationSec = 0,
+                        ringDurationSec = 0,
+                        hasWelcomeVideo = false,
+                        isOffline = isOffline
+                    )
+                )
+            }
+            return
+        }
+
+        // Priority 4: Welcome video call
+        val hasWelcomeVideo = cfg != null && cfg.enabled && cfg.videoId.isNotBlank()
+        val videoUrl = if (hasWelcomeVideo) "$base/api/media/${cfg.videoId}" else null
+        val durationSec = cfg?.callDurationSec?.coerceIn(5, 300) ?: 30
+        val ringSec = cfg?.ringDurationSec?.coerceIn(1, 30) ?: 5
 
         transientState.update {
             it.copy(
                 activeCall = ActiveCallState(
-                    callType = callType,
+                    callType = "video",
+                    callMode = CallMode.WELCOME,
+                    initialPhase = CallPhase.RINGING,
                     videoUrl = videoUrl,
                     maxDurationSec = durationSec,
                     ringDurationSec = ringSec,
-                    isCustomCall = isCustom
+                    hasWelcomeVideo = hasWelcomeVideo,
+                    isOffline = isOffline
                 )
             )
         }
     }
 
-    fun endCall(durationSec: Int, outcome: String) {
+    fun onCallConnected() {
+        val call = transientState.value.activeCall ?: return
+        viewModelScope.launch {
+            when (call.callMode) {
+                CallMode.CUSTOM -> repository.markCallStageConnected(
+                    isCustomCall = true,
+                    markWelcomeCallUsed = true
+                )
+                CallMode.WELCOME -> if (call.callType == "video" && call.hasWelcomeVideo) {
+                    repository.markCallStageConnected(
+                        isCustomCall = false,
+                        markWelcomeCallUsed = true
+                    )
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun endCall(durationSec: Int, currentPhase: CallPhase) {
         val call = transientState.value.activeCall ?: return
         transientState.update { it.copy(activeCall = null) }
+
+        if (call.callMode == CallMode.DENIED) {
+            return
+        }
+
+        val (outcome, followUpStage) = when {
+            call.callMode == CallMode.REPEAT -> "missed" to "repeatCall"
+            currentPhase == CallPhase.CONNECTED -> {
+                val followUp = if (call.callMode == CallMode.WELCOME && call.hasWelcomeVideo) {
+                    "afterCall"
+                } else {
+                    null
+                }
+                "completed" to followUp
+            }
+            else -> "cancelled" to null
+        }
+
+        val reportedDuration = if (outcome == "completed") durationSec.coerceAtLeast(1) else 0
+
         viewModelScope.launch {
-            repository.logCallCompleted(
+            repository.logCallOutcome(
                 callType = call.callType,
-                durationSec = durationSec,
+                durationSec = reportedDuration,
                 outcome = outcome,
-                isCustomCall = call.isCustomCall
+                followUpStage = followUpStage
             )
         }
     }

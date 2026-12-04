@@ -9,9 +9,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,9 +97,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -133,7 +149,7 @@ fun ChatScreen(
     onAttachImage: (android.net.Uri) -> Unit,
     onAttachDocument: (android.net.Uri) -> Unit,
     onClearAttachment: () -> Unit,
-    onStartVoiceRecord: () -> Unit,
+    onStartVoiceRecord: (holdToRecord: Boolean) -> Unit,
     onCancelVoiceRecord: () -> Unit,
     onSendVoiceRecord: () -> Unit,
     onToggleAudioPlayback: (messageId: String, sourceUrl: String) -> Unit,
@@ -192,7 +208,14 @@ fun ChatScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) onStartVoiceRecord()
+        if (granted) onStartVoiceRecord(false)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // Proceed whether granted or denied (CallOverlayScreen shows "You" fallback if denied)
+        onStartCall("video")
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -220,11 +243,11 @@ fun ChatScreen(
         conv.fourthReplySent
     val customCallReady = conv?.codeStatus == "approved" &&
         !conv.customCallVideoId.isNullOrBlank() &&
-        !conv.customCallUsed
+        !conv.customCallUsed &&
+        conv.customCallDurationMin >= 1
     val welcomeCallReady = conv != null &&
         sequenceCallsDone &&
-        !conv.welcomeCallUsed &&
-        (state.welcomeCallConfig?.enabled != false)
+        !conv.welcomeCallUsed
     val hasActiveCallBadge = customCallReady || welcomeCallReady
 
     Scaffold(
@@ -240,7 +263,18 @@ fun ChatScreen(
                 isDark = chatColors.isDark,
                 strings = strings,
                 onAvatarClick = { showProfilePreview = true },
-                onVideoCallClick = { onStartCall("video") },
+                onVideoCallClick = {
+                    val needsCamera = customCallReady || welcomeCallReady
+                    val camGranted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (needsCamera && !camGranted) {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    } else {
+                        onStartCall("video")
+                    }
+                },
                 onAudioCallClick = { onStartCall("audio") },
                 onToggleDarkMode = onToggleDarkMode,
                 onOpenSettings = { onNavigate(AppScreen.SETTINGS) }
@@ -357,20 +391,17 @@ fun ChatScreen(
                     pendingAttachmentName = state.pendingAttachment?.fileName,
                     pendingAttachmentSize = state.pendingAttachment?.sizeBytes ?: 0L,
                     isRecordingVoice = state.isRecordingVoice,
+                    isHoldRecording = state.isHoldRecording,
                     recordingSeconds = state.recordingSeconds,
                     strings = strings,
                     onTextChange = onComposerChange,
                     onAttachClick = { showAttachmentSheet = true },
                     onClearAttachment = onClearAttachment,
                     onSendClick = onSendClick,
-                    onMicClick = {
-                        val granted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.RECORD_AUDIO
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (granted) onStartVoiceRecord()
-                        else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    onRequestMicPermission = {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     },
+                    onStartVoice = onStartVoiceRecord,
                     onCancelVoice = onCancelVoiceRecord,
                     onSendVoice = onSendVoiceRecord
                 )
@@ -929,9 +960,16 @@ private fun PingzaMessageBubble(
                                 fontWeight = FontWeight.SemiBold,
                                 color = textColor
                             )
-                            val dur = message.callDurationSec ?: 0
+                            val dur = (message.callDurationSec ?: 0).coerceAtLeast(0)
+                            val durFormatted = String.format(Locale.US, "%d:%02d", dur / 60, dur % 60)
+                            val outcomeText = when (message.callOutcome) {
+                                "completed" -> "Completed • $durFormatted"
+                                "missed" -> "Missed"
+                                "cancelled" -> "Cancelled"
+                                else -> "${message.callOutcome ?: "completed"} • $durFormatted"
+                            }
                             Text(
-                                text = "${message.callOutcome ?: "completed"} • ${dur}s",
+                                text = outcomeText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = textColor.copy(alpha = 0.75f)
                             )
@@ -1077,17 +1115,36 @@ private fun PingzaComposerBar(
     pendingAttachmentName: String?,
     pendingAttachmentSize: Long,
     isRecordingVoice: Boolean,
+    isHoldRecording: Boolean,
     recordingSeconds: Int,
     strings: PingzaStrings,
     onTextChange: (String) -> Unit,
     onAttachClick: () -> Unit,
     onClearAttachment: () -> Unit,
     onSendClick: () -> Unit,
-    onMicClick: () -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onStartVoice: (holdToRecord: Boolean) -> Unit,
     onCancelVoice: () -> Unit,
     onSendVoice: () -> Unit
 ) {
     val chatColors = LocalPingzaChatColors.current
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    var isSwipeCancelActive by remember { mutableStateOf(false) }
+
+    val latestStartVoice by rememberUpdatedState(onStartVoice)
+    val latestSendVoice by rememberUpdatedState(onSendVoice)
+    val latestCancelVoice by rememberUpdatedState(onCancelVoice)
+    val latestRequestMic by rememberUpdatedState(onRequestMicPermission)
+    val cancelSwipeThresholdPx = remember(density) { with(density) { -96.dp.toPx() } }
+
+    val timerText = remember(recordingSeconds) {
+        val clamped = recordingSeconds.coerceIn(0, 60)
+        String.format(Locale.US, "%d:%02d / 1:00", clamped / 60, clamped % 60)
+    }
+    val nearLimit = recordingSeconds >= 50
 
     Surface(
         color = chatColors.headerBg,
@@ -1126,28 +1183,48 @@ private fun PingzaComposerBar(
                 }
             }
 
-            if (isRecordingVoice) {
+            if (isRecordingVoice && !isHoldRecording) {
+                // Tap-to-record (hands-free) bar: Cancel + timer (max 1:00) + explicit Send button
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tap_recording_bar"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = onCancelVoice) {
+                    TextButton(
+                        onClick = onCancelVoice,
+                        modifier = Modifier.testTag("cancel_voice_button")
+                    ) {
                         Text(strings.cancelRecording, color = Color(0xFFF87171))
                     }
-                    Text(
-                        text = "${strings.recordingVoiceLabel} (${recordingSeconds}s)",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = chatColors.activeGreen,
+                    Row(
                         modifier = Modifier.weight(1f),
-                        textAlign = TextAlign.Center
-                    )
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFEF4444))
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "${strings.recordingVoiceLabel} $timerText",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = if (nearLimit) Color(0xFFFBBF24) else chatColors.activeGreen
+                        )
+                    }
                     FilledIconButton(
                         onClick = onSendVoice,
                         colors = IconButtonDefaults.filledIconButtonColors(
                             containerColor = chatColors.actionBlue,
                             contentColor = Color.White
                         ),
-                        modifier = Modifier.size(46.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("send_voice_button")
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = strings.sendVoice)
                     }
@@ -1157,61 +1234,210 @@ private fun PingzaComposerBar(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Bottom
                 ) {
-                    IconButton(
-                        onClick = onAttachClick,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("attach_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AttachFile,
-                            contentDescription = strings.chooseAttachment,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (isHoldRecording) {
+                        // Press-and-hold banner kept inline so right-side mic pointerInput stays mounted
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(MaterialTheme.colorScheme.background)
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("hold_recording_banner"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFEF4444))
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = timerText,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (nearLimit) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onBackground
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = if (isSwipeCancelActive) strings.releaseToCancelHint else strings.holdToSendHint,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isSwipeCancelActive) Color(0xFFF87171) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onAttachClick,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("attach_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AttachFile,
+                                contentDescription = strings.chooseAttachment,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = text,
+                            onValueChange = onTextChange,
+                            placeholder = {
+                                Text(
+                                    text = strings.typeMessageHint,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            maxLines = 4,
+                            shape = RoundedCornerShape(24.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = chatColors.actionBlue,
+                                unfocusedBorderColor = chatColors.bubbleBorder,
+                                focusedContainerColor = MaterialTheme.colorScheme.background,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.background
+                            ),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { onSendClick() }),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("message_input")
                         )
                     }
 
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        placeholder = {
-                            Text(
-                                text = strings.typeMessageHint,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
-                        maxLines = 4,
-                        shape = RoundedCornerShape(24.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = chatColors.actionBlue,
-                            unfocusedBorderColor = chatColors.bubbleBorder,
-                            focusedContainerColor = MaterialTheme.colorScheme.background,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.background
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { onSendClick() }),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("message_input")
-                    )
-
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val hasContent = text.isNotBlank() || !pendingAttachmentName.isNullOrBlank()
-                    FilledIconButton(
-                        onClick = { if (hasContent) onSendClick() else onMicClick() },
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = chatColors.actionBlue,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .size(46.dp)
-                            .testTag(if (hasContent) "send_message_button" else "voice_record_button")
-                    ) {
-                        Icon(
-                            imageVector = if (hasContent) Icons.AutoMirrored.Filled.Send else Icons.Default.Mic,
-                            contentDescription = if (hasContent) "Send" else "Record voice message"
+                    val hasContent = !isHoldRecording &&
+                        (text.isNotBlank() || !pendingAttachmentName.isNullOrBlank())
+
+                    if (hasContent) {
+                        FilledIconButton(
+                            onClick = onSendClick,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = chatColors.actionBlue,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("send_message_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send"
+                            )
+                        }
+                    } else {
+                        val micSize by animateDpAsState(
+                            targetValue = if (isHoldRecording) 54.dp else 48.dp,
+                            label = "mic_button_size"
                         )
+                        val micColor by animateColorAsState(
+                            targetValue = when {
+                                isHoldRecording && isSwipeCancelActive -> Color(0xFF991B1B)
+                                isHoldRecording -> Color(0xFFEF4444)
+                                else -> chatColors.actionBlue
+                            },
+                            label = "mic_button_color"
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .size(micSize)
+                                .clip(CircleShape)
+                                .background(micColor)
+                                .semantics(mergeDescendants = true) {
+                                    role = Role.Button
+                                    contentDescription = "Record voice message"
+                                    onClick {
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!granted) {
+                                            latestRequestMic()
+                                        } else {
+                                            latestStartVoice(false)
+                                        }
+                                        true
+                                    }
+                                }
+                                .pointerInput(context) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+
+                                        val granted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!granted) {
+                                            val up = waitForUpOrCancellation()
+                                            if (up != null) {
+                                                latestRequestMic()
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        var releasedBeforeHold = false
+                                        val earlyUp = withTimeoutOrNull(220L) {
+                                            val upOrCancel = waitForUpOrCancellation()
+                                            releasedBeforeHold = true
+                                            upOrCancel
+                                        }
+
+                                        if (releasedBeforeHold) {
+                                            if (earlyUp != null) {
+                                                // Single tap -> enter tap-to-record mode with Send button
+                                                latestStartVoice(false)
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        // Pressed & held >= 220ms -> record while held & auto-send on release
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        isSwipeCancelActive = false
+                                        latestStartVoice(true)
+
+                                        var cancelledBySwipe = false
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                            if (change == null) {
+                                                isSwipeCancelActive = false
+                                                latestCancelVoice()
+                                                break
+                                            }
+
+                                            val dx = change.position.x - down.position.x
+                                            cancelledBySwipe = dx < cancelSwipeThresholdPx
+                                            isSwipeCancelActive = cancelledBySwipe
+
+                                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                                isSwipeCancelActive = false
+                                                if (cancelledBySwipe) {
+                                                    latestCancelVoice()
+                                                } else {
+                                                    latestSendVoice()
+                                                }
+                                                break
+                                            }
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                                .testTag("voice_record_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = Color.White
+                            )
+                        }
                     }
                 }
             }

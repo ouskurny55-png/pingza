@@ -57,15 +57,21 @@ class VoiceRecorderHelper(private val context: Context) {
         val mr = recorder ?: error("Not recording")
         val file = currentFile ?: error("No recording file")
         val storageId = currentStorageId ?: error("Missing voice ID")
-        val durationSec = ((System.currentTimeMillis() - startMillis) / 1000L)
+        val elapsedMs = System.currentTimeMillis() - startMillis
+        val durationSec = (elapsedMs / 1000L)
             .toInt()
-            .coerceIn(1, 3600)
+            .coerceIn(1, MAX_DURATION_SEC)
 
-        runCatching { mr.stop() }
+        val stopOk = runCatching { mr.stop() }.isSuccess
         runCatching { mr.release() }
         recorder = null
         currentFile = null
         currentStorageId = null
+
+        if (!stopOk || !file.exists() || file.length() <= 0L) {
+            file.delete()
+            error("Recording too short")
+        }
 
         RecordedVoiceNote(
             storageId = storageId,
@@ -73,6 +79,10 @@ class VoiceRecorderHelper(private val context: Context) {
             mimeType = "audio/mp4",
             durationSec = durationSec
         )
+    }
+
+    companion object {
+        const val MAX_DURATION_SEC = 60
     }
 
     fun cancelRecording() {
