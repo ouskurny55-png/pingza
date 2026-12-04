@@ -88,9 +88,16 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateBranding(displayName: String, logoDataUrl: String) {
-        context.dataStore.edit {
-            it[Keys.BRAND_DISPLAY_NAME] = displayName.ifBlank { "Messages" }
-            it[Keys.BRAND_LOGO_DATA_URL] = logoDataUrl
+        val normalizedName = displayName.ifBlank { "Messages" }
+        context.dataStore.edit { prefs ->
+            val currentName = prefs[Keys.BRAND_DISPLAY_NAME]
+            val currentLogo = prefs[Keys.BRAND_LOGO_DATA_URL]
+            if (currentName != normalizedName) {
+                prefs[Keys.BRAND_DISPLAY_NAME] = normalizedName
+            }
+            if (currentLogo != logoDataUrl) {
+                prefs[Keys.BRAND_LOGO_DATA_URL] = logoDataUrl
+            }
         }
     }
 

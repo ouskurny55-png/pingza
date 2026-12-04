@@ -83,15 +83,36 @@ class ChatRepository(
 
     val messagesFlow: Flow<List<ChatMessageEntity>> = dao.observeMessages()
 
-    suspend fun refreshBrandingAndCallConfig() = withContext(Dispatchers.IO) {
+    @Volatile
+    private var lastBrandingFetchMillis: Long = 0L
+
+    suspend fun refreshBrandingAndCallConfig(forceBranding: Boolean = true) = withContext(Dispatchers.IO) {
         if (networkMonitor.currentNetworkQuality() == NetworkQuality.OFFLINE) return@withContext
-        runCatching {
-            val branding = api.getBranding()
-            val name = (branding.appName ?: "").ifBlank { branding.displayName ?: "" }.ifBlank { "Messages" }
-            preferences.updateBranding(name, branding.logoDataUrl ?: "")
+        val now = System.currentTimeMillis()
+        if (forceBranding || now - lastBrandingFetchMillis >= 4_000L) {
+            runCatching {
+                val branding = api.getBranding()
+                val name = (branding.displayName ?: "")
+                    .ifBlank { branding.appName ?: "" }
+                    .ifBlank { "Messages" }
+                preferences.updateBranding(name, branding.logoDataUrl ?: "")
+                lastBrandingFetchMillis = now
+            }
         }
         runCatching {
             _welcomeCallConfig.value = api.getWelcomeCallConfig()
+        }
+    }
+
+    suspend fun refreshCallSnapshotBeforeCall() = withContext(Dispatchers.IO) {
+        if (networkMonitor.currentNetworkQuality() == NetworkQuality.OFFLINE) return@withContext
+        val settings = preferences.getCurrentSettings()
+        runCatching {
+            _welcomeCallConfig.value = api.getWelcomeCallConfig()
+        }
+        runCatching {
+            val convResp = api.getConversation(settings.sessionId)
+            _conversationSummary.value = convResp.conversation
         }
     }
 

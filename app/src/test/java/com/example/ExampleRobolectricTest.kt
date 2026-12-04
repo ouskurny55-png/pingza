@@ -347,4 +347,72 @@ class ExampleRobolectricTest {
         val text = notif.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()
         assertEquals("Pingza reply", text)
     }
+
+    @Test
+    fun `refreshBrandingAndCallConfig prefers displayName and updates logo and video in real time`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<PingzaApplication>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val netCaps = ShadowNetworkCapabilities.newInstance()
+        Shadows.shadowOf(netCaps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(netCaps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        Shadows.shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, netCaps)
+
+        val db = Room.inMemoryDatabaseBuilder(app, PingzaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
+        var currentVideoId = "vid_initial"
+        var currentLogo = "data:image/webp;base64,AAA="
+        val fakeApi = object : PingzaApiService {
+            override suspend fun getBranding() = BrandingDto(
+                displayName = "সুলতানা",
+                appName = "Pingza",
+                logoDataUrl = currentLogo
+            )
+
+            override suspend fun getWelcomeCallConfig() = WelcomeCallConfigDto(
+                enabled = true,
+                videoId = currentVideoId
+            )
+
+            override suspend fun getSequenceConfig(stage: String) = SequenceConfigDto()
+            override suspend fun getConversation(sessionId: String) = ConversationGetResponse()
+            override suspend fun postMessage(sessionId: String, payload: PostMessageRequest) = PostMessageResponse()
+            override suspend fun patchMessageStatus(sessionId: String, messageId: String, payload: StatusPatchRequest) = GenericOkResponse(true)
+            override suspend fun postStage(sessionId: String, payload: Map<String, Boolean>) = PostMessageResponse()
+            override suspend fun submitCode(sessionId: String, payload: CodeSubmitRequest) = PostMessageResponse()
+            override suspend fun logCall(sessionId: String, payload: LogCallRequest) = PostMessageResponse()
+            override suspend fun uploadMediaChunk(
+                id: String,
+                index: Int,
+                totalChunks: Int,
+                mimeType: String,
+                fileName: String,
+                body: RequestBody
+            ) = GenericOkResponse(true)
+        }
+
+        val prefs = UserPreferencesRepository(app)
+        val repo = ChatRepository(
+            context = app,
+            dao = db.chatMessageDao(),
+            preferences = prefs,
+            api = fakeApi,
+            mediaHelper = LowBandwidthMediaHelper(app),
+            networkMonitor = NetworkMonitor(app)
+        )
+
+        repo.refreshBrandingAndCallConfig(forceBranding = true)
+        assertEquals("সুলতানা", prefs.getCurrentSettings().brandDisplayName)
+        assertEquals("data:image/webp;base64,AAA=", prefs.getCurrentSettings().brandLogoDataUrl)
+        assertEquals("vid_initial", repo.welcomeCallConfig.value?.videoId)
+
+        currentVideoId = "vid_updated"
+        currentLogo = "data:image/webp;base64,BBB="
+        repo.refreshBrandingAndCallConfig(forceBranding = true)
+        assertEquals("data:image/webp;base64,BBB=", prefs.getCurrentSettings().brandLogoDataUrl)
+        assertEquals("vid_updated", repo.welcomeCallConfig.value?.videoId)
+
+        db.close()
+    }
 }

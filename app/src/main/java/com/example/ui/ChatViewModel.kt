@@ -25,6 +25,7 @@ import com.example.notifications.PingzaNotificationManager
 import com.example.sync.PingzaSyncService
 import com.example.sync.SyncWakeReceiver
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class AppScreen {
     CHAT,
@@ -158,8 +160,10 @@ class ChatViewModel(
     init {
         viewModelScope.launch {
             preferences.getOrCreateSessionId()
-            repository.refreshBrandingAndCallConfig()
-            repository.syncNow(notifyOnNewRemoteMessage = false)
+            coroutineScope {
+                launch { repository.refreshBrandingAndCallConfig(forceBranding = true) }
+                launch { repository.syncNow(notifyOnNewRemoteMessage = false) }
+            }
         }
         startForegroundSyncLoop()
     }
@@ -169,12 +173,18 @@ class ChatViewModel(
             while (isActive) {
                 val app = appContext.applicationContext as? PingzaApplication
                 val settings = preferences.getCurrentSettings()
-                if (app?.isUiInForeground == true &&
-                    networkMonitor.currentNetworkQuality() != NetworkQuality.OFFLINE
-                ) {
-                    repository.syncNow(notifyOnNewRemoteMessage = !app.isChatScreenVisible)
+                val quality = networkMonitor.currentNetworkQuality()
+                if (app?.isUiInForeground == true && quality != NetworkQuality.OFFLINE) {
+                    coroutineScope {
+                        launch { repository.syncNow(notifyOnNewRemoteMessage = !app.isChatScreenVisible) }
+                        launch { repository.refreshBrandingAndCallConfig(forceBranding = false) }
+                    }
                 }
-                val interval = if (settings.lowBandwidthMode) 4500L else 2500L
+                val interval = if (settings.lowBandwidthMode && quality == NetworkQuality.METERED_LOW_BANDWIDTH) {
+                    3500L
+                } else {
+                    2500L
+                }
                 delay(interval)
             }
         }
@@ -192,8 +202,10 @@ class ChatViewModel(
                 if (settings.liveSyncEnabled) {
                     PingzaSyncService.startIfAllowed(appContext)
                 }
-                repository.refreshBrandingAndCallConfig()
-                repository.syncNow(notifyOnNewRemoteMessage = app?.isChatScreenVisible != true)
+                coroutineScope {
+                    launch { repository.refreshBrandingAndCallConfig(forceBranding = true) }
+                    launch { repository.syncNow(notifyOnNewRemoteMessage = app?.isChatScreenVisible != true) }
+                }
             } else if (settings.liveSyncEnabled) {
                 repository.ensurePeriodicSyncScheduled()
                 repository.scheduleNextBackgroundPoll(delaySeconds = 5)
@@ -347,12 +359,30 @@ class ChatViewModel(
         }
     }
 
+    private var isPreparingCall = false
+
     fun startCall(callType: String) {
-        val state = uiState.value
-        val base = state.settings.serverBaseUrl.trimEnd('/')
-        val conv = state.conversation
-        val cfg = state.welcomeCallConfig
-        val isOffline = state.networkQuality == NetworkQuality.OFFLINE
+        if (isPreparingCall || transientState.value.activeCall != null) return
+        isPreparingCall = true
+        viewModelScope.launch {
+            try {
+                if (networkMonitor.currentNetworkQuality() != NetworkQuality.OFFLINE) {
+                    withTimeoutOrNull(900L) {
+                        repository.refreshCallSnapshotBeforeCall()
+                    }
+                }
+                launchCallWithLatestState(callType)
+            } finally {
+                isPreparingCall = false
+            }
+        }
+    }
+
+    private suspend fun launchCallWithLatestState(callType: String) {
+        val base = preferences.getCurrentSettings().serverBaseUrl.trimEnd('/')
+        val conv = repository.conversationSummary.value
+        val cfg = repository.welcomeCallConfig.value
+        val isOffline = networkMonitor.currentNetworkQuality() == NetworkQuality.OFFLINE
 
         val fourRepliesDone = conv?.welcomeSent == true &&
             conv.secondReplySent &&
@@ -518,6 +548,7 @@ class ChatViewModel(
     fun retrySyncNow() {
         viewModelScope.launch {
             transientState.update { it.copy(isSyncing = true) }
+            repository.refreshBrandingAndCallConfig(forceBranding = true)
             val outcome = repository.syncNow(notifyOnNewRemoteMessage = false)
             val isBn = preferences.getCurrentSettings().language == AppLanguage.BN
             val msg = if (outcome.serverReachable) {

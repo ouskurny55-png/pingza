@@ -80,7 +80,8 @@ object PingzaNetworkClient {
         val headersInterceptor = Interceptor { chain ->
             val request = chain.request().newBuilder()
                 .header("Accept", "application/json")
-                .header("Cache-Control", "no-store")
+                .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                .header("Pragma", "no-cache")
                 .header("X-Pingza-Client", "android-app/1.0")
                 .build()
             chain.proceed(request)

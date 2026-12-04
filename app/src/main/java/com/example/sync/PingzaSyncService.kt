@@ -75,6 +75,7 @@ class PingzaSyncService : Service() {
         val app = applicationContext as? PingzaApplication ?: return
 
         pollingJob = serviceScope.launch {
+            var tickCount = 0
             while (isActive) {
                 val settings = app.preferencesRepository.getCurrentSettings()
                 if (!settings.liveSyncEnabled) {
@@ -84,13 +85,16 @@ class PingzaSyncService : Service() {
 
                 val quality = app.networkMonitor.currentNetworkQuality()
                 if (quality != NetworkQuality.OFFLINE) {
-                    app.chatRepository.syncNow(notifyOnNewRemoteMessage = true)
+                    val outcome = app.chatRepository.syncNow(notifyOnNewRemoteMessage = true)
+                    if (outcome.downloadedCount > 0 || tickCount % 5 == 0) {
+                        app.chatRepository.refreshBrandingAndCallConfig(forceBranding = true)
+                    }
+                    tickCount++
                 }
 
                 val delayMs = when {
                     quality == NetworkQuality.OFFLINE -> 15_000L
-                    settings.lowBandwidthMode && quality == NetworkQuality.METERED_LOW_BANDWIDTH -> 10_000L
-                    settings.lowBandwidthMode -> 6_000L
+                    settings.lowBandwidthMode && quality == NetworkQuality.METERED_LOW_BANDWIDTH -> 8_000L
                     else -> 3_000L
                 }
                 delay(delayMs)
