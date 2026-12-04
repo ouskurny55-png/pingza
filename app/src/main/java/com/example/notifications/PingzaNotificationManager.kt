@@ -42,10 +42,10 @@ object PingzaNotificationManager {
 
             val replyChannel = NotificationChannel(
                 CHANNEL_ADMIN_REPLIES,
-                "Messages & Admin Replies",
+                "Pingza Replies",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Instant push notifications when a new reply arrives from pingza.xyz."
+                description = "Instant message notifications from Pingza."
                 enableVibration(true)
                 enableLights(true)
                 setShowBadge(true)
@@ -54,10 +54,10 @@ object PingzaNotificationManager {
 
             val syncChannel = NotificationChannel(
                 CHANNEL_LIVE_SYNC,
-                "Background Message Sync",
+                "Pingza Live Connection",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps live push notifications active even when the app is closed."
+                description = "Keeps Pingza notifications active."
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
@@ -187,7 +187,7 @@ object PingzaNotificationManager {
 
         val latestMsg = messages.last()
         val fallbackPreview = latestMsg.body.ifBlank {
-            if (isBengali) "নতুন রিপ্লাই এসেছে" else "New admin reply"
+            if (isBengali) "পিংজা রিপ্লাই" else "Pingza reply"
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ADMIN_REPLIES)
@@ -300,11 +300,8 @@ object PingzaNotificationManager {
 
         return NotificationCompat.Builder(context, CHANNEL_LIVE_SYNC)
             .setSmallIcon(R.drawable.ic_stat_pingza)
-            .setContentTitle(brandTitle.ifBlank { "Messages" })
-            .setContentText(
-                if (isBengali) "লাইভ পুশ নোটিফিকেশন চালু আছে"
-                else "Listening for live admin replies"
-            )
+            .setContentTitle(brandTitle.ifBlank { "Pingza" })
+            .setContentText("Pingza reply")
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setSilent(true)

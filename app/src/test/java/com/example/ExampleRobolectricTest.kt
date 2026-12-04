@@ -335,4 +335,16 @@ class ExampleRobolectricTest {
         assertTrue(helper.stopAndBuild().isFailure)
         helper.cancelRecording()
     }
+
+    @Test
+    fun `sync service notification shows Pingza reply instead of listening text`() {
+        val app = ApplicationProvider.getApplicationContext<PingzaApplication>()
+        val notif = PingzaNotificationManager.buildSyncServiceNotification(
+            context = app,
+            brandTitle = "Messages",
+            isBengali = false
+        )
+        val text = notif.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()
+        assertEquals("Pingza reply", text)
+    }
 }
